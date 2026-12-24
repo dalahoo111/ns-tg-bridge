@@ -1,6 +1,6 @@
-"""NodeSeek <-> Telegram 桥（2026-11-27，移植 NodeSeeker 扩展的 TG 侧全部功能到服务端）。
+"""NodeSeek <-> Telegram 桥。
 
-跑在签到面板进程里，复用面板存的账号 Cookie（面板重新登录后自动用上新 Cookie）。
+服务一个 NodeSeek 账号，Cookie 每次请求时现取，换了 Cookie 不用重启。
 bot 需在 BotFather 开 Threaded Mode：所有内容按「话题」分窗口推送到 owner 私聊。
 
 话题：
@@ -18,10 +18,10 @@ bot 需在 BotFather 开 Threaded Mode：所有内容按「话题」分窗口推
 - 发私信是变更操作：只发一次、不换指纹重试；结果不明如实回报，绝不自动重发。
 - NS→TG 推送失败时游标/已读集合不前进，下轮重推，不丢消息；首次启用只建基线，不补历史。
 - 先推进 TG offset 再处理：宁可漏处理一条，也不重复发私信。
-- 登录失效连续 ALERT_AFTER 次告警一次，恢复后报恢复；不刷屏。
+- 连续失败 ALERT_AFTER 次告警一次，恢复后报恢复；不刷屏。只有拿到证据（LOGIN_BAD / 401）才说登录失效。
 
-配置（settings 表，tools/dm_bridge_setup.py 写入）：dm_enabled / dm_account_id / dm_my_uid /
-dm_owner_chat_id / dm_interval，密钥 dm_bot_token、dm_nodeimage_key（Fernet 加密）。
+配置（settings 表，tools/bridge_setup.py 写入）：dm_enabled / dm_my_uid / dm_owner_chat_id / dm_interval，
+密钥 ns_cookie、dm_bot_token、dm_nodeimage_key（Fernet 加密）。
 """
 
 from __future__ import annotations
@@ -45,7 +45,7 @@ import requests
 from . import core
 from .store import Store, now_str
 
-log = logging.getLogger("nscheckin.dmbridge")
+log = logging.getLogger(__name__)
 
 NSB = "https://www.nodeseek.com"
 NS = NSB + "/api/notification/"
@@ -57,7 +57,10 @@ DRAND = "https://api.drand.sh/8990e7a9aaed2ffed73dbd7092123d6f289930540d76513362
 
 ALERT_AFTER = 3
 CF_BLOCK = "__cf_block__"      # ns_request 的哨兵：本机 IP 被 NodeSeek 的 Cloudflare 安全验证拦截
-CF_BACKOFF = 300               # IP 被风控（浏览器匿名也过不了验证）时 5 分钟探测一次
+BROWSER_DOWN = "__browser_down__"  # ns_request 的哨兵：浏览器服务本身出错，跟登录无关
+LOGIN_BAD = "__login_bad__"    # ns_request 的哨兵：不带账号能访问、带账号被拦 = 登录失效
+BROWSER_DOWN_PROBE = 60        # 浏览器服务故障告警后多久探测一次
+CF_BACKOFF = 300               # IP 被风控（不带账号也被拦）时 5 分钟探测一次
 ACTIVITY_PERIOD = 60           # 提及/回复/RSS 约 60 秒查一次
 POST_BUDGET = 3                # 每轮最多抓几个帖子页
 POST_TTL = 600                 # 同一帖子页 10 分钟内复用（仅当缓存里确有所需楼层时）
@@ -69,9 +72,11 @@ NS_STALE_MIN = 600             # /healthz：NS 侧超过这么久（且 ≥5 个
 TG_STALE = 300                 # /healthz：TG getUpdates 超过这么久没成功返回就判 down（长轮询 50s 一次）
 MAX_FILE = 20 * 1024 * 1024
 MAX_ACT_PHOTOS = 6             # 回复/提及/关注动态每条最多附几张图（表情也算），多的只给链接
-NS_STATIC = NSB + "/static/"   # 主站静态资源（表情等）：普通请求会被 Cloudflare 拦，走浏览器并落本地缓存
+NS_STATIC = NSB + "/static/"   # 主站静态资源（表情等）：取到后落本地缓存
 SEEN_LIMIT = 500
 UNREAD = "👀 "
+DM_TAIL = re.compile(r" \((?:LV \d+)?(?: ?\d+天)?\)$")   # _dm_name 拼在名字后的等级/天数尾巴
+MINE = "📤 <b>我</b>："       # 网页上自己发的私信镜像到 TG 时的前缀
 PEER_INFO_TTL = 6 * 3600       # 好友等级/注册时间（getInfo）内存缓存
 DM_NAME_REFRESH = 86400        # 每个私信话题名（天数会变）最多一天刷新一次
 DM_NAME_PER_CYCLE = 1          # 每轮最多刷新几个话题名，避免集中请求 getInfo
@@ -114,11 +119,20 @@ def ns_request(method: str, url: str, cookie: str, body: dict | None = None,
         headers["Cookie"] = cookie
     if method == "POST":
         headers.update({"Content-Type": "application/json", "Origin": NSB})
-    # 主站请求由 core._request 交给常驻浏览器代发（验证由浏览器自己过）；不换指纹重试。
-    resp, _ver, err = core._request(method, url, headers=headers, json_data=body, allow_fingerprint_retry=False)
+    resp, via, err = core.request(method, url, headers=headers, json_data=body)
     if resp is None:
-        # 浏览器匿名都过不了验证 = 服务器 IP 被风控；其它是网络/浏览器故障，结果不明
-        return (403, CF_BLOCK) if core.ip_blocked() else (None, err)
+        # 浏览器匿名都过不了验证 = 服务器 IP 被风控；浏览器服务出错另记哨兵；其它是网络故障，结果不明
+        if err and err.startswith(core.IP_BLOCKED):
+            return 403, CF_BLOCK
+        if err and err.startswith(core.BROWSER_FAILED):
+            return None, BROWSER_DOWN
+        return None, err
+    if cookie and resp.status == 403 and core.is_block_page(resp.text):
+        # 浏览器代发时匿名已先过了验证，走到这里说明只有带账号才被拦；
+        # 没配浏览器（直连）时，不带账号再访问一次首页来区分是 IP 被拦还是登录失效
+        blocked = False if via == "browser" else core.anonymous_blocked()
+        if blocked is not None:
+            return 403, CF_BLOCK if blocked else LOGIN_BAD
     if "json" not in accept:
         return resp.status, resp.text
     try:
@@ -128,22 +142,21 @@ def ns_request(method: str, url: str, cookie: str, body: dict | None = None,
 
 
 def ns_bytes(url: str, cookie: str) -> bytes:
-    """主站二进制资源（表情图片）：由常驻浏览器代取，复用桥所用账号的上下文。"""
-    return core.browser_get_bytes(url, cookie)
-
-
-def is_cf_block(text: str) -> bool:
-    t = (text or "")[:4000].lower()
-    return ("security check" in t or "just a moment" in t or "cf-chl" in t or "__cf$cv$params" in t)
+    """主站二进制资源（表情图片）。"""
+    return core.site_bytes(url, cookie)
 
 
 def tg_request(token: str, method: str, payload: dict, timeout: int = 20, files: dict | None = None) -> dict:
     url = TGAPI.format(token=token, method=method)
-    if files:
-        data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else str(v)) for k, v in payload.items()}
-        r = requests.post(url, data=data, files=files, timeout=timeout)
-    else:
-        r = requests.post(url, json=payload, timeout=timeout)
+    try:
+        if files:
+            data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else str(v)) for k, v in payload.items()}
+            r = requests.post(url, data=data, files=files, timeout=timeout)
+        else:
+            r = requests.post(url, json=payload, timeout=timeout)
+    except requests.RequestException as exc:
+        # 异常文本里带完整 URL，也就带着 Bot Token；抹掉再抛，别写进日志
+        raise type(exc)(str(exc).replace(token, "***")) from None
     return r.json()
 
 
@@ -517,7 +530,6 @@ class Bridge:
         self.store, self.ns, self.tg, self.fetch, self.upload, self.clock = store, ns, tg, fetch, upload, clock
         self.nsfetch = nsfetch
         self.static_dir = Path(store.db_path).parent / "ns-static"
-        self.account_id = int(store.get("dm_account_id") or 0)
         self.owner = str(store.get("dm_owner_chat_id") or "").strip()
         self.token = store.get_secret("dm_bot_token")
         self.nodeimage_key = store.get_secret("dm_nodeimage_key")
@@ -525,6 +537,8 @@ class Bridge:
         self.my_uid = int(store.get("dm_my_uid") or 0)
         self.fail_count, self.alerted, self.cycle_n = 0, False, 0
         self.cf_blocked = False
+        self.browser_down = False
+        self.login_bad = self.login_told = False   # 登录失效有证据 / 已就此提醒过
         self.act_every = max(1, round(ACTIVITY_PERIOD / self.interval))
         self.post_budget = POST_BUDGET
         self._post_cache: dict = {}
@@ -535,9 +549,14 @@ class Bridge:
         self.last_tg_ok_ts = 0.0       # TG getUpdates 最近一次成功返回
         self.stop = threading.Event()
         self.lock = threading.RLock()
+        # 私信镜像锁：poll_dm 整轮与「发私信 + 取回其 NS id」互斥，轮询不会看到“已发出但还没登记”的消息
+        self.dm_lock = threading.Lock()
         with store._db() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS dm_map(tg_msg_id INTEGER PRIMARY KEY, ns_uid INTEGER NOT NULL, "
                          "ns_name TEXT, created_at TEXT)")
+            if "ns_msg_id" not in {r[1] for r in conn.execute("PRAGMA table_info(dm_map)")}:
+                conn.execute("ALTER TABLE dm_map ADD COLUMN ns_msg_id INTEGER")
+            conn.execute("CREATE INDEX IF NOT EXISTS dm_map_ns ON dm_map(ns_msg_id)")
             conn.execute("CREATE TABLE IF NOT EXISTS br_topics(kind TEXT NOT NULL, ns_uid INTEGER NOT NULL DEFAULT 0, "
                          "thread_id INTEGER NOT NULL, name TEXT, PRIMARY KEY(kind, ns_uid))")
             conn.execute("CREATE TABLE IF NOT EXISTS br_read(ns_msg_id INTEGER PRIMARY KEY, ns_uid INTEGER NOT NULL, "
@@ -548,12 +567,12 @@ class Bridge:
     # ------------------------------------------------------------ 配置/状态
     @staticmethod
     def configured(store: Store) -> bool:
-        return (store.get("dm_enabled") == "1" and bool(store.get("dm_account_id"))
-                and bool(store.get("dm_owner_chat_id")) and bool(store.get("dm_my_uid"))
-                and bool(store.get_secret("dm_bot_token")))
+        return (store.get("dm_enabled") == "1" and bool(store.get("dm_owner_chat_id"))
+                and bool(store.get("dm_my_uid")) and bool(store.get_secret("dm_bot_token"))
+                and bool(store.get_secret("ns_cookie")))
 
     def _cookie(self) -> str:
-        return self.store.account_secrets(self.account_id).get("cookie", "")
+        return self.store.get_secret("ns_cookie")
 
     def _jget(self, key: str, default: Any) -> Any:
         raw = self.store.get(key)
@@ -611,7 +630,7 @@ class Bridge:
         return int(d["result"]["message_id"]) if d.get("ok") else None
 
     def _image_bytes(self, url: str) -> bytes:
-        """外站图床直接下载；主站静态资源（表情）走浏览器，并按 URL 落本地缓存——表情是固定一套，取一次就够。"""
+        """外站图床直接下载；主站静态资源（表情）按 URL 落本地缓存——表情是固定一套，取一次就够。"""
         if not url.startswith(NSB + "/"):
             return self.fetch(url)
         if not url.startswith(NS_STATIC):
@@ -712,6 +731,11 @@ class Bridge:
         self.peer_info[uid] = (self.clock(), info)
         return info
 
+    @staticmethod
+    def _dm_base_name(title: str) -> str:
+        """_dm_name 的逆：从话题名「名字 (LV x xxx天)」取回名字；只剥我们自己拼的尾巴。"""
+        return DM_TAIL.sub("", title.removeprefix(UNREAD)) or title
+
     def _dm_name(self, uid: int, name: str = "") -> str:
         """好友话题名（不含 👀）。取不到等级/注册时间时只用名字，之后的刷新会补上。"""
         info = self._peer_info(uid) or {}
@@ -794,10 +818,16 @@ class Bridge:
         return None
 
     # ------------------------------------------------------------ 映射
-    def _remember(self, tg_msg_id: int, uid: int, name: str) -> None:
+    # dm_map：TG 消息 ↔ NS 私信。ns_msg_id 是镜像的唯一键——每条 NS 私信在 TG 里恰好对应一次，
+    # 不论它来自对方、网页上的我、还是经 TG 发出的我。
+    def _remember(self, tg_msg_id: int, uid: int, name: str, ns_msg_id: int | None = None) -> None:
         with self.store._db() as conn:
-            conn.execute("INSERT OR REPLACE INTO dm_map(tg_msg_id, ns_uid, ns_name, created_at) VALUES(?,?,?,?)",
-                         (tg_msg_id, uid, name, now_str()))
+            conn.execute("INSERT OR REPLACE INTO dm_map(tg_msg_id, ns_uid, ns_name, created_at, ns_msg_id) "
+                         "VALUES(?,?,?,?,?)", (tg_msg_id, uid, name, now_str(), ns_msg_id))
+
+    def _mirrored(self, ns_msg_id: int) -> bool:
+        with self.store._db() as conn:
+            return conn.execute("SELECT 1 FROM dm_map WHERE ns_msg_id=? LIMIT 1", (ns_msg_id,)).fetchone() is not None
 
     def _lookup(self, tg_msg_id: int) -> tuple[int, str] | None:
         with self.store._db() as conn:
@@ -805,31 +835,52 @@ class Bridge:
         return (int(row["ns_uid"]), row["ns_name"] or "") if row else None
 
     # ------------------------------------------------------------ 健康
-    def _health(self, ok: bool, why: str = "") -> None:
+    def _health(self, ok: bool, why: str = "", login_bad: bool = False) -> None:
         if ok:
             if self.alerted:
-                self.say("✅ NodeSeek 桥已恢复")
+                self.say("✅ 好耶，NodeSeek 桥已恢复正常啦～(ﾟ▽ﾟ*)")
             self.fail_count, self.alerted, self.cf_blocked, self.last_ok = 0, False, False, now_str()
+            self.browser_down = self.login_bad = self.login_told = False
             self.last_ok_ts = self.clock()
             return
         self.fail_count += 1
+        self.browser_down = self.cf_blocked = False
+        self.login_bad = login_bad
         log.warning("拉取失败（第 %d 次）：%s", self.fail_count, why)
+        # 先报过别的原因、后来才坐实登录失效：这条需要用户动手，单独再提醒一次
+        if self.fail_count >= ALERT_AFTER and (not self.alerted or (login_bad and not self.login_told)):
+            self.alerted = True
+            if login_bad:
+                self.login_told = True
+                self.say("🚨 <b>哎呀，NodeSeek 账号登录失效了 (;´༎ຶД༎ຶ`)</b>\n"
+                         f"依据：{html.escape(why[:200])}\n"
+                         "请在浏览器重新登录 NodeSeek，再用 tools/bridge_setup.py 更新 NS_COOKIE；不用重启桥，会自动续上。")
+            else:
+                self.say("🚨 <b>哎呀，NodeSeek 桥拉取失败了 (;´༎ຶД༎ຶ`)</b>\n"
+                         f"原因：{html.escape(why[:200])}\n"
+                         "还不能确定是不是登录问题，先不用操作：桥每 5 分钟自动再试，恢复后会通知你。")
+
+    def _browser_failed(self, where: str) -> None:
+        """浏览器服务出错：账号 Cookie 没坏，不要叫用户重新登录。"""
+        self.fail_count += 1
+        self.browser_down = True
+        log.warning("%s 失败：浏览器服务不可用（第 %d 次）", where, self.fail_count)
         if self.fail_count >= ALERT_AFTER and not self.alerted:
             self.alerted = True
-            self.say("⚠️ <b>NodeSeek 桥拉取失败</b>\n"
-                     f"原因：{html.escape(why[:200])}\n"
-                     "多半是登录失效：请到签到面板重新登录该账号，恢复后会自动续上。")
+            self.say("🚨 <b>哎呀，NodeSeek 桥：浏览器服务不可用 (;´༎ຶД༎ຶ`)</b>\n"
+                     "代发请求连续失败（与登录无关，<b>不用</b>重新登录），请检查浏览器服务。\n"
+                     "桥每分钟探测一次，恢复后会通知你。")
 
     def _cf_blocked(self, where: str) -> None:
-        """浏览器匿名都过不了 NS 的 Cloudflare 验证（服务器 IP 被风控）：跟登录无关。
+        """不带账号也被 NS 的安全验证拦住（服务器 IP 被风控）：跟登录无关。
         连续 ALERT_AFTER 轮才告警，偶发一次静默；之后 5 分钟探测一次。"""
         self.fail_count += 1
         self.cf_blocked = True
-        log.warning("%s 被 Cloudflare 风控（浏览器也过不了验证，第 %d 次）", where, self.fail_count)
+        log.warning("%s 被安全验证拦截（不带账号也一样，第 %d 次）", where, self.fail_count)
         if self.fail_count >= ALERT_AFTER and not self.alerted:
             self.alerted = True
-            self.say("⚠️ <b>NodeSeek 风控了服务器 IP</b>\n"
-                     "浏览器连续几轮都过不了 Cloudflare 验证（与登录无关，<b>不用</b>重新登录）。\n"
+            self.say("🚨 <b>哎呀，NodeSeek 风控了服务器 IP (;´༎ຶД༎ຶ`)</b>\n"
+                     "不带账号访问也连续几轮被安全验证拦住（与登录无关，<b>不用</b>重新登录）。\n"
                      "桥每 5 分钟探测一次，恢复后会自动通知你。")
 
     # ------------------------------------------------------------ 帖子
@@ -866,16 +917,32 @@ class Bridge:
 
     # ------------------------------------------------------------ NS→TG 私信
     def poll_dm(self) -> int:
+        with self.dm_lock:
+            return self._poll_dm()
+
+    def _poll_dm(self) -> int:
         cookie = self._cookie()
         if not cookie:
-            self._health(False, "账号没有 Cookie")
+            self._health(False, "账号没有 Cookie", login_bad=True)
             return 0
         status, data = self.ns("GET", "message/list", cookie)
         if data == CF_BLOCK:
             self._cf_blocked("message/list")
             return 0
+        if data == BROWSER_DOWN:
+            self._browser_failed("message/list")
+            return 0
+        if data == LOGIN_BAD or status == 401:
+            self._health(False, "不带账号能正常访问，带上账号就被拒" if data == LOGIN_BAD
+                         else "message/list HTTP 401", login_bad=True)
+            return 0
         if status != 200 or not isinstance(data, dict) or data.get("success") is not True:
-            self._health(False, f"message/list HTTP {status}")
+            if status is None:
+                why = f"网络错误（{str(data)[:120]}）"
+            else:
+                msg = str(data.get("message") or "")[:80] if isinstance(data, dict) else ""
+                why = f"message/list HTTP {status}" + (f"（{msg}）" if msg else "")
+            self._health(False, why)
             return 0
         convs = data.get("msgArray") or []
         raw_cursor = self.store.get("dm_cursor")
@@ -903,8 +970,9 @@ class Bridge:
                 mid = int(m["id"])
                 if mid <= cursor:
                     continue
-                if int(m["sender_id"]) == peer:
-                    if not self._forward_dm(peer, name, m, is_system):
+                sender = int(m["sender_id"])
+                if sender in (peer, self.my_uid) and not self._mirrored(mid):
+                    if not self._forward_dm(peer, name, m, is_system, mine=sender == self.my_uid):
                         self.store.set("dm_cursor", str(new_cursor))
                         return forwarded
                     forwarded += 1
@@ -915,7 +983,7 @@ class Bridge:
         self._health(True)
         return forwarded
 
-    def _forward_dm(self, peer: int, name: str, m: dict, is_system: bool) -> bool:
+    def _forward_dm(self, peer: int, name: str, m: dict, is_system: bool, mine: bool = False) -> bool:
         text, imgs = split_images(str(m.get("content") or ""))
         if is_system:
             body = f"<b>{system_category(text)}</b>\n{html.escape(text)[:MAX_TG_TEXT]}"
@@ -931,34 +999,38 @@ class Bridge:
                     imgs = imgs + extra[:MAX_ACT_PHOTOS]
             return self.deliver("system", body, photos=imgs) is not None
         body = html.escape(text)[:MAX_TG_TEXT]
+        if mine:
+            body = MINE + body
         ids = self.deliver("dm", body, uid=peer, name=name, photos=imgs,
                            root_prefix=f"💬 <b>{html.escape(name)}</b> <code>{peer}</code>\n")
         if ids is None:
             return False
         for i in ids:
-            self._remember(i, peer, name)
+            self._remember(i, peer, name, int(m["id"]))
+        if mine:
+            self._mark_unread(peer, m)
         return True
 
     # ------------------------------------------------------------ 已读状态 👀
-    def _track_read(self, uid: int, content: str, thread: int | None) -> None:
-        if not thread:
-            return
+    def _find_sent(self, uid: int, content: str) -> dict | None:
+        """刚经桥发出的那条私信（在 dm_lock 内调用：期间不会有别的“我发的、同内容”的新消息被轮询处理）。"""
         st, conv = self.ns("GET", f"message/with/{uid}", self._cookie())
         if st != 200 or not isinstance(conv, dict):
-            return
+            return None
         mine = [m for m in conv.get("msgArray") or []
                 if int(m.get("sender_id") or 0) == self.my_uid and str(m.get("content") or "") == content]
-        if not mine:
+        return max(mine, key=lambda x: int(x["id"])) if mine else None
+
+    def _mark_unread(self, uid: int, m: dict) -> None:
+        """我发的消息对方还没读 → 话题名加 👀，poll_read 读到后去掉。"""
+        row = self._topic_row("dm", uid)
+        if not row or int(m.get("viewed") or 0) == 1:
             return
-        m = max(mine, key=lambda x: int(x["id"]))
-        if int(m.get("viewed") or 0) == 1:
-            return
+        thread = int(row["thread_id"])
         with self.store._db() as conn:
             conn.execute("INSERT OR REPLACE INTO br_read(ns_msg_id, ns_uid, thread_id, created_at) VALUES(?,?,?,?)",
                          (int(m["id"]), uid, thread, self.clock()))
-        row = self._topic_row("dm", uid)
-        if row:
-            self._rename(thread, UNREAD + (row["name"] or ""))
+        self._rename(thread, UNREAD + (row["name"] or ""))
 
     def poll_read(self) -> None:
         with self.store._db() as conn:
@@ -1164,7 +1236,10 @@ class Bridge:
         path = (d.get("result") or {}).get("file_path")
         if not path:
             raise RuntimeError("getFile 失败")
-        blob = self.fetch(TGFILE.format(token=self.token, path=path))
+        try:
+            blob = self.fetch(TGFILE.format(token=self.token, path=path))
+        except Exception as exc:              # 异常文本可能带 URL（含 Bot Token），只留类型
+            raise RuntimeError(f"从 Telegram 下载图片失败（{type(exc).__name__}）") from None
         ext = path.rsplit(".", 1)[-1] if "." in path else "jpg"
         return self.upload(self.nodeimage_key, f"tg.{ext}", blob, mime or "image/jpeg")
 
@@ -1191,18 +1266,30 @@ class Bridge:
         if not content:
             self.say("这类消息暂不支持（只支持文字和图片）", reply_to=mid, thread=thread)
             return
-        status, data = self.ns("POST", "message/send", self._cookie(),
-                               {"receiverUid": uid, "content": content, "markdown": markdown})
+        with self.dm_lock:
+            status, data = self.ns("POST", "message/send", self._cookie(),
+                                   {"receiverUid": uid, "content": content, "markdown": markdown})
+            sent = None
+            if status == 200 and isinstance(data, dict) and data.get("success") is True:
+                try:
+                    sent = self._find_sent(uid, content)
+                    if sent:
+                        # 用户在 TG 打的这条就是该 NS 私信的镜像；轮询见到此 id 不会再推
+                        self._remember(mid, uid, name, int(sent["id"]))
+                        self._mark_unread(uid, sent)
+                    else:
+                        log.warning("TG→NS 已发送但没取回 NS id，下轮会以「我」的身份补显示一次 uid=%d", uid)
+                except Exception:
+                    log.exception("登记已发私信失败")
         if status == 200 and isinstance(data, dict) and data.get("success") is True:
-            log.info("TG→NS 已发送 uid=%d len=%d img=%s", uid, len(content), bool(photo))
+            log.info("TG→NS 已发送 uid=%d len=%d img=%s ns_id=%s", uid, len(content), bool(photo),
+                     sent and sent.get("id"))
             if not self._react(mid):
                 self.say(f"✅ 已发给 {html.escape(name)}", reply_to=mid, thread=thread)
-            try:
-                self._track_read(uid, content, thread)
-            except Exception:
-                log.exception("已读跟踪失败")
         elif data == CF_BLOCK:
             self.say("❌ 没发出去：服务器 IP 正被 NodeSeek 风控拦截，等解封后再发", reply_to=mid, thread=thread)
+        elif data == LOGIN_BAD:
+            self.say("❌ 没发出去：NodeSeek 账号登录失效了，重新登录后再发", reply_to=mid, thread=thread)
         elif status is None:
             self.say("⚠️ 发送结果不明（网络异常），为防重复没有重试，请到 NS 网页确认。", reply_to=mid, thread=thread)
         else:
@@ -1227,7 +1314,7 @@ class Bridge:
         topic = self._topic_by_thread(thread) if thread else None
         target = None
         if topic and topic[0] == "dm":
-            target = (topic[1], topic[2].split(" ", 1)[-1])
+            target = (topic[1], self._dm_base_name(topic[2]))
         if target is None:
             reply = msg.get("reply_to_message") or {}
             if reply.get("message_id"):
@@ -1357,7 +1444,7 @@ class Bridge:
             topics = conn.execute("SELECT count(*) FROM br_topics WHERE kind='dm'").fetchone()[0]
             unread = conn.execute("SELECT count(*) FROM br_read").fetchone()[0]
             lucky = conn.execute("SELECT count(*) FROM br_lucky WHERE status='pending'").fetchone()[0]
-        return (f"<b>NodeSeek 桥</b>\n状态：{'⏸ 暂停' if self.paused else ('🚧 服务器 IP 被 NS 风控，5 分钟探测一次' if self.cf_blocked else ('⚠️ 拉取失败' if self.alerted else '✅ 运行中'))}"
+        return (f"<b>NodeSeek 桥</b>\n状态：{'⏸ 暂停' if self.paused else ('🚧 服务器 IP 被 NS 风控，5 分钟探测一次' if self.cf_blocked else ('🛠 浏览器服务不可用，每分钟探测一次' if self.browser_down and self.alerted else ('🔑 登录失效，需要重新登录' if self.login_bad and self.alerted else ('⚠️ 拉取失败' if self.alerted else '✅ 运行中'))))}"
                 f"{' · 🔕 静音' if self.silent else ''}\n"
                 f"账号 uid：<code>{self.my_uid}</code> · 每 {self.interval}s 拉一次\n"
                 f"最近一次正常：{self.last_ok or '-'}\n私信话题 {topics} 个 · 等对方已读 {unread} 条\n"
@@ -1424,19 +1511,21 @@ class Bridge:
     def start(self) -> None:
         self._safe(self.welcome, "welcome")
         for fn, pause, name in (
-            (self.cycle, lambda: CF_BACKOFF if self.cf_blocked else (300 if self.alerted else self.interval), "ns-poll"),
+            (self.cycle, lambda: CF_BACKOFF if self.cf_blocked else (
+                (BROWSER_DOWN_PROBE if self.browser_down else 300) if self.alerted else self.interval), "ns-poll"),
             (self.poll_tg, lambda: 0, "tg-poll"),
         ):
             threading.Thread(target=self._loop, args=(fn, pause, name), name=f"dm-{name}", daemon=True).start()
-        log.info("NodeSeek 桥已启动：account=%d interval=%ds", self.account_id, self.interval)
+        log.info("NodeSeek 桥已启动：uid=%d interval=%ds", self.my_uid, self.interval)
 
     def health(self) -> tuple[str, str]:
-        """给 /healthz 的 (bridge, detail)。bridge 只有 up/down 两值，供 Kuma 关键字 `"bridge":"up"`。
+        """给 /healthz 的 (bridge, detail)。bridge 只有 up/down 两值，方便监控按关键字判断。
         暂停是用户主动操作，算 up；已告警（登录失效/被 NS 风控连续多轮）或两侧任一长时间无成功则 down。"""
         if self.paused:
             return "up", "paused"
         if self.alerted:
-            return "down", "cf-blocked" if self.cf_blocked else "alerted"
+            return "down", "cf-blocked" if self.cf_blocked else (
+                "browser-down" if self.browser_down else ("login-bad" if self.login_bad else "alerted"))
         now = self.clock()
         if now - (self.last_ok_ts or self.started_at) > max(NS_STALE_MIN, 5 * self.interval):
             return "down", "ns-stale"

@@ -1,6 +1,6 @@
-# Telegram 桥使用说明
+# 配置与使用
 
-桥运行在面板进程内，复用面板里某个账号的登录 Cookie（在面板重新登录后自动用上新 Cookie）。同一时间只服务一个 NodeSeek 账号。
+桥同一时间只服务一个 NodeSeek 账号、一个 Telegram 用户。
 
 ## 1. 准备 bot
 
@@ -11,31 +11,51 @@
 
 如果没开 Threaded Mode，桥会退回到在主对话里推送，回私信时需要对转发过来的消息点「回复」。
 
-好友话题名是「用户名 (LV x xxx天)」：等级和注册天数取自对方的公开资料（`/api/account/getInfo/<uid>`），
-每个话题最多每天刷新一次，避免频繁请求；取不到资料时话题名只显示用户名，下次刷新再补上。
-对方尚未通读你的消息时，话题名前会加 👀。
+## 2. 取 NodeSeek Cookie
 
-## 2. 准备 NodeImage Key（可选）
+1. 在浏览器登录 NodeSeek，按 F12 打开开发者工具，切到 Network（网络），刷新页面。
+2. 点第一个 `www.nodeseek.com` 请求，在 Request Headers（请求标头）里复制 `Cookie` 的完整值，里面应当有 `session=`。
+3. 你的 uid 是个人主页地址 `/space/` 后面的数字。
 
-从 Telegram 发图片到 NodeSeek 时，图片会先上传到 [NodeImage](https://www.nodeimage.com) 图床再以 Markdown 发出，需要 API Key（在 NodeImage 个人设置里获取）。不配也能用，只是不能从 TG 往 NS 发图。
+Cookie 等同于登录凭据，不要发给别人。取完后在那个浏览器里点「退出登录」，可能会让这份 Cookie 一起失效。
 
-## 3. 启用
+## 3. 写入配置
 
-密钥从 stdin 传入，不出现在命令行和进程列表里：
+密钥从标准输入传入，不出现在命令历史和进程列表里。用 root 执行：
 
 ```bash
-cd /opt/nscheckin
-printf 'NS_DM_BOT_TOKEN=%s\nNODEIMAGE_API_KEY=%s\n' "$BOT_TOKEN" "$NODEIMAGE_KEY" \
-  | sudo -u nscheckin env NS_PANEL_DATA=/opt/nscheckin/data ./venv/bin/python tools/bridge_setup.py \
-      --account <面板里的账号ID> --my-uid <该账号的 NS uid> --owner <你的 TG user id> --interval 30
-sudo systemctl restart nscheckin
+cd /opt/ns-tg-bridge
+read -rsp 'Bot Token: ' BOT_TOKEN; echo
+read -rsp 'NodeSeek Cookie: ' NS_COOKIE; echo
+printf 'BOT_TOKEN=%s\nNS_COOKIE=%s\n' "$BOT_TOKEN" "$NS_COOKIE" \
+  | runuser -u ns-tg-bridge -- ./venv/bin/python tools/bridge_setup.py \
+      --my-uid <你的 NS uid> --owner <你的 TG user id>
+unset BOT_TOKEN NS_COOKIE
+systemctl restart ns-tg-bridge
 ```
 
-- `--account`：面板里的账号 ID，用 `tools/bridge_setup.py --list` 查看
-- `--my-uid`：该 NodeSeek 账号的 uid，即个人主页 `/space/<uid>` 里的数字
-- `--interval`：私信轮询间隔（秒，最小 15，建议 30 以上）；提及、回复和 RSS 每两轮查一次
+一定要用 `ns-tg-bridge` 用户运行配置工具，否则数据库文件会变成 root 所有，桥写不进去。
 
-停用：`tools/bridge_setup.py --disable` 后重启服务。
+| 参数 | 作用 |
+|---|---|
+| `--my-uid` · `--owner` | NodeSeek uid · Telegram user id |
+| `--interval` | 私信轮询间隔，单位秒，最小 15，默认 30 |
+| `--browser-url` | 浏览器服务地址，见 [browser-service.md](browser-service.md) |
+| `--show` | 看当前配置，密钥只显示「已设 / 未设」 |
+| `--disable` · `--enable` | 停用 / 启用，改完重启服务 |
+
+标准输入还可以加一行 `NODEIMAGE_API_KEY=`：从 Telegram 往 NodeSeek 发图时，图片会先传到 [NodeImage](https://www.nodeimage.com) 图床。不配也能用，只是不能发图。没给的项保持原值。
+
+### 登录失效后换 Cookie
+
+重新取一份 Cookie，只传这一项。**不用重启**，下一轮自动生效：
+
+```bash
+cd /opt/ns-tg-bridge
+read -rsp 'NodeSeek Cookie: ' NS_COOKIE; echo
+printf 'NS_COOKIE=%s\n' "$NS_COOKIE" | runuser -u ns-tg-bridge -- ./venv/bin/python tools/bridge_setup.py
+unset NS_COOKIE
+```
 
 ## 4. 命令
 
@@ -56,11 +76,41 @@ sudo systemctl restart nscheckin
 | `/topics` | 列出话题 |
 | `/close` | 在某个话题里发，删除该话题 |
 
-消息发出成功时会给你的消息加一个 👍 表情。
+## 5. 行为说明
 
-## 5. 用到的 NodeSeek 接口
+**私信**
 
-全部用账号 Cookie 请求，不需要打码。配了自建浏览器服务（见 README「打码服务」）时，这些请求由真浏览器代发；否则用 curl_cffi 模拟浏览器 TLS 指纹：
+- 在好友的话题里发文字或图片就是回他，发出成功时你的消息会加上 👍。
+- 你在 NodeSeek 网页上发的私信也会同步过来，前面带「📤 我：」。
+- 话题名是「用户名 (LV x xxx天)」，等级和注册天数取自对方的公开资料，每个话题最多每天刷新一次。
+- 话题名带 👀 表示对方还没读，读了自动去掉。
+
+**回复、提及里的图片和表情**
+
+- 先发文字，再把这一楼的图片和表情逐张发出。每条最多 6 张，多出的会注明数量。被引用的那段话里的图不会重复发送。
+- 文字里表情的位置记为 `[表情]`，图片记为 `[图片]`。
+- 表情取到后缓存在数据目录的 `ns-static/`，每个只取一次；取不到时以链接的形式发出。
+
+**正文取不到时**
+
+帖子页还没有这一楼、抓取失败或本轮额度用完时，这一条先不推送，下一轮再试。等满 30 分钟仍然取不到，才只推标题并注明原因。
+
+## 6. 告警与健康检查
+
+连续 3 轮拉取失败才告警一次，恢复后再通知一次。告警会区分原因：
+
+| 告警 | 依据 | 要不要处理 |
+|---|---|---|
+| 登录失效 | 不带账号能访问、带上账号就被拦，或返回 401 | 要，换 Cookie |
+| 风控了服务器 IP | 不带账号也被拦 | 不用，每 5 分钟探测一次，解除后自动续上 |
+| 浏览器服务不可用 | 代发请求失败 | 检查浏览器服务 |
+| 拉取失败 | 其它原因，会附上错误 | 先观察，每 5 分钟自动再试 |
+
+`GET http://127.0.0.1:8791/healthz` 返回 `{"ok": true, "bridge": "up", "bridge_detail": "ok", ...}`。`bridge` 为 `down` 时，`bridge_detail` 是原因：
+
+`login-bad` 登录失效 · `cf-blocked` IP 被拦 · `browser-down` 浏览器服务故障 · `alerted` 其它拉取失败 · `ns-stale` / `tg-stale` 太久没有成功访问 NodeSeek / Telegram
+
+## 7. 用到的 NodeSeek 接口
 
 | 接口 | 用途 |
 |---|---|
@@ -68,22 +118,13 @@ sudo systemctl restart nscheckin
 | `GET /api/notification/message/with/{uid}` | 与某人的完整会话 |
 | `POST /api/notification/message/send` `{receiverUid, content, markdown}` | 发私信 |
 | `GET /api/notification/at-me/list` · `reply-to-me/list` | 提及 / 回复 |
-| `GET /post-{id}-{page}` | 帖子页 HTML，用于取标题、正文、引用和楼层内容（每页 10 楼） |
+| `GET /api/account/getInfo/{uid}` | 对方的用户名、等级、注册时间 |
+| `GET /post-{id}-{page}` | 帖子页，用于取标题、正文、引用和楼层内容（每页 10 楼） |
 | `GET https://rss.nodeseek.com/` | 新帖 RSS |
 | `GET /api/content/floor-data` + drand 公开随机数 | 计算抽奖结果 |
 
-Cookie 过期时 NodeSeek 会对这些接口返回 Cloudflare 挑战页（403），看起来像被封，其实到面板重新登录即可恢复。
+## 8. 数据与备份
 
-### 回复、提及里的图片和表情
+全部在数据目录（默认安装为 `/opt/ns-tg-bridge/data`）：`bridge.db` 是配置和状态，`master.key` 是加密密钥，`ns-static/` 是表情缓存。
 
-推送回复、提及、关注动态时，先发文字，再把这一楼的图片和表情逐张发出。每条最多 6 张，多出的会注明数量，请点链接查看。文字里表情的位置记为 `[表情]`，图片记为 `[图片]`。被引用的那段话里的图不会重复发送。
-
-外站图床的图片直接下载。表情放在 NodeSeek 主站的 `/static/` 下，普通请求会被 Cloudflare 拦截，所以要经自建浏览器服务的 `/fetch`（`binary: true`）去取，取到后缓存在数据目录的 `ns-static/` 里，每个表情只取一次。没配浏览器服务时，表情会以链接的形式发出。
-
-### 正文取不到时
-
-正文取不到时（帖子页还没有这一楼、抓取失败或本轮额度用完），这一条不推送，下一轮再试。等满 30 分钟仍然取不到，才只推标题，并注明原因。
-
-## 6. 数据
-
-桥的状态全部存在面板的 SQLite 里：`dm_map`（TG 消息 → NS 用户）、`br_topics`（话题映射）、`br_read`（等待对方已读）、`br_lucky`（抽奖订阅），以及 `settings` 表中 `dm_*` / `br_*` 开头的键。Bot Token 与 NodeImage Key 加密存储。
+备份时 `bridge.db` 和 `master.key` 要一起备。只丢了 `master.key` 的话，已保存的 Cookie 和 Token 解不开，桥会拒绝启动；删掉 `bridge.db` 重新配置即可。

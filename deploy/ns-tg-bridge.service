@@ -1,0 +1,29 @@
+[Unit]
+Description=ns-tg-bridge - NodeSeek <-> Telegram bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ns-tg-bridge
+Group=ns-tg-bridge
+WorkingDirectory=/opt/ns-tg-bridge
+Environment=NS_BRIDGE_DATA=/opt/ns-tg-bridge/data
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ns-tg-bridge/venv/bin/python -m ns_tg_bridge
+Restart=always
+RestartSec=10
+# 退出码 2 = 还没配置或已停用，重启也没用
+RestartPreventExitStatus=2
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/ns-tg-bridge/data
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

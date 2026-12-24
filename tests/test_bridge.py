@@ -7,11 +7,12 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nscheckin import bridge as d  # noqa: E402
-from nscheckin.store import Store  # noqa: E402
+from ns_tg_bridge import bridge as d  # noqa: E402
+from ns_tg_bridge.store import Store  # noqa: E402
 
 ME, PEER, OWNER = 100, 200, "999"
 
@@ -127,10 +128,9 @@ class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(os.path.join(self.tmp.name, "t.db"), os.path.join(self.tmp.name, "k.key"))
-        aid = self.store.add_account(label="big", username="u@example.com", password="p", mode="lucky")
-        self.store.update_account(aid, {"cookie": "c=1"})
-        for k, v in {"dm_enabled": "1", "dm_account_id": str(aid), "dm_my_uid": str(ME), "dm_owner_chat_id": OWNER}.items():
+        for k, v in {"dm_enabled": "1", "dm_my_uid": str(ME), "dm_owner_chat_id": OWNER}.items():
             self.store.set(k, v)
+        self.store.set_secret("ns_cookie", "c=1")
         self.store.set_secret("dm_bot_token", "1:abc")
         self.store.set_secret("dm_nodeimage_key", "k" * 32)
         self.ns, self.tg = FakeNS(), FakeTG()
@@ -207,6 +207,73 @@ class BridgeTests(unittest.TestCase):
             self.b.poll_dm()
         self.assertEqual(self.b.health(), ("down", "cf-blocked"))
 
+    def test_browser_down_alert_does_not_ask_relogin(self):
+        """浏览器服务挂了：告警必须说清不用重新登录，恢复后报恢复。"""
+        self.b.poll_tg()
+        self.ns.list_status = 200
+        orig = self.ns.__call__
+        self.b.ns = lambda m, u, c, body=None, accept="application/json": (None, d.BROWSER_DOWN) if u == "message/list" else orig(m, u, c, body, accept)
+        for _ in range(d.ALERT_AFTER):
+            self.b.poll_dm()
+        self.assertEqual(self.b.health(), ("down", "browser-down"))
+        alerts = [s["text"] for s in self.tg.sent() if "浏览器服务不可用" in s.get("text", "")]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("不用", alerts[0])
+        self.assertNotIn("重新登录该账号", alerts[0])
+        self.assertFalse(any("多半是登录失效" in s.get("text", "") for s in self.tg.sent()))
+        self.b.ns = orig
+        self.b.poll_dm()
+        self.assertEqual(self.b.health(), ("up", "ok"))
+        self.assertFalse(self.b.browser_down)
+        self.assertIn("已恢复", self.tg.sent()[-1]["text"])
+
+    def _alert_for(self, status, data):
+        orig = self.ns.__call__
+        self.b.ns = lambda m, u, c, body=None, accept="application/json": (status, data) if u == "message/list" else orig(m, u, c, body, accept)
+        for _ in range(d.ALERT_AFTER + 2):
+            self.b.poll_dm()
+        alerts = [s["text"] for s in self.tg.sent() if "🚨" in s.get("text", "")]
+        self.assertEqual(len(alerts), 1)               # 只报一次，不刷屏
+        return alerts[0]
+
+    def test_alert_login_bad_only_with_evidence(self):
+        self.assertIn("登录失效", self._alert_for(403, d.LOGIN_BAD))
+        self.assertEqual(self.b.health(), ("down", "login-bad"))
+
+    def test_alert_401_is_login_bad(self):
+        self.assertIn("登录失效", self._alert_for(401, None))
+
+    def test_alert_unknown_failure_does_not_claim_login(self):
+        """原因不明的 403/5xx/网络错误不许说成登录失效。"""
+        text = self._alert_for(403, None)
+        self.assertIn("HTTP 403", text)
+        self.assertNotIn("多半是登录失效", text)
+        self.assertNotIn("请重新登录", text)
+        self.assertEqual(self.b.health(), ("down", "alerted"))
+
+    def test_login_bad_after_unknown_alert_is_told_once(self):
+        """先报了「原因不明」，随后坐实登录失效：要再提醒一次，但只一次。"""
+        self._alert_for(403, None)
+        orig = self.ns.__call__
+        for data in (d.LOGIN_BAD, None, d.LOGIN_BAD, d.LOGIN_BAD):
+            self.b.ns = lambda m, u, c, body=None, accept="application/json", data=data: (403, data) if u == "message/list" else orig(m, u, c, body, accept)
+            self.b.poll_dm()
+        alerts = [s["text"] for s in self.tg.sent() if "🚨" in s.get("text", "")]
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("登录失效", alerts[1])
+
+    def test_alert_network_error_text(self):
+        self.assertIn("网络错误", self._alert_for(None, "TimeoutError: read timed out"))
+
+    def test_login_bad_flag_clears_on_recovery(self):
+        orig = self.ns.__call__
+        self._alert_for(403, d.LOGIN_BAD)
+        self.b.ns = orig
+        self.ns.list_status = 200
+        self.b.poll_dm()
+        self.assertFalse(self.b.login_bad)
+        self.assertIn("恢复正常", self.tg.sent()[-1]["text"])
+
     def test_health_paused_counts_as_up(self):
         self.store.set("dm_paused", "1")
         self.now += 10 * d.NS_STALE_MIN
@@ -226,6 +293,14 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(d.Bridge.configured(self.store))
         self.store.set("dm_enabled", "0")
         self.assertFalse(d.Bridge.configured(self.store))
+        self.store.set("dm_enabled", "1")
+        self.store.set_secret("ns_cookie", "")
+        self.assertFalse(d.Bridge.configured(self.store))
+
+    def test_new_cookie_used_without_restart(self):
+        self.assertEqual(self.b._cookie(), "c=1")
+        self.store.set_secret("ns_cookie", "c=2")
+        self.assertEqual(self.b._cookie(), "c=2")
 
     def test_baseline_does_not_forward_history(self):
         self.ns.add(5, PEER, ME, "old")
@@ -240,15 +315,16 @@ class BridgeTests(unittest.TestCase):
         self.ns.add(7, ME, PEER, "mine")
         self.ns.add(8, PEER, ME, "second")
         self.ns.add(9, 300, ME, "other person")
-        self.assertEqual(self.b.poll_dm(), 3)
+        self.assertEqual(self.b.poll_dm(), 4)
         topics = self.tg.sent("createForumTopic")
         self.assertEqual(len(topics), 2)
         self.assertEqual(topics[0]["name"], "Peer (LV 3 202天)")
         sends = self.tg.sent()
         self.assertEqual(sends[0]["text"], "a&lt;b")
         self.assertEqual(sends[0]["message_thread_id"], sends[1]["message_thread_id"])
-        self.assertNotEqual(sends[0]["message_thread_id"], sends[2]["message_thread_id"])
-        self.assertFalse(any("mine" in p["text"] for p in sends))
+        self.assertEqual(sends[1]["text"], d.MINE + "mine")          # 网页上我发的也镜像，带前缀
+        self.assertEqual(sends[0]["message_thread_id"], sends[2]["message_thread_id"])
+        self.assertNotEqual(sends[0]["message_thread_id"], sends[3]["message_thread_id"])
         self.assertEqual(self.b.poll_dm(), 0)
 
     def test_deleted_topic_is_recreated(self):
@@ -335,6 +411,22 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(body["markdown"])
         self.assertEqual(body["content"], "看\n\n![image](https://cdn.nodeimage.com/i/up.png)")
 
+    def test_bot_token_never_leaks_through_errors(self):
+        token = "123456789:" + "A" * 35
+        err = d.requests.ConnectionError(f"Max retries exceeded with url: /bot{token}/getUpdates")
+        with mock.patch.object(d.requests, "post", side_effect=err):
+            with self.assertRaises(d.requests.ConnectionError) as cm:
+                d.tg_request(token, "getUpdates", {})
+        self.assertNotIn(token, str(cm.exception))
+        self.assertIn("Max retries", str(cm.exception))
+
+        def fetch(url):
+            raise RuntimeError(f"404 for url: {url}")
+        self.b.token, self.b.fetch = token, fetch
+        self.b.handle_update(self.msg(None, thread=self._open_topic(), photo=[{"file_id": "x", "file_size": 1}]))
+        self.assertIn("图片上传图床失败", self.tg.sent()[-1]["text"])
+        self.assertFalse(any(token in str(c) for c in self.tg.calls))
+
     def test_ambiguous_send_not_retried(self):
         thread = self._open_topic()
         self.ns.send_status = None
@@ -369,6 +461,119 @@ class BridgeTests(unittest.TestCase):
         self.b.handle_update(self.msg("/resume"))
         self.b.handle_update(self.msg("hello", thread=thread))
         self.assertEqual(len(self.ns_sends()), 1)
+
+    # ---------------- 私信镜像：以 NS 消息 id 为唯一键
+    def _ns_ids_in_map(self):
+        with self.store._db() as conn:
+            return {r[0] for r in conn.execute("SELECT ns_msg_id FROM dm_map WHERE ns_msg_id IS NOT NULL")}
+
+    def test_web_sent_message_mirrored_once_with_unread_mark(self):
+        thread = self._open_topic()
+        self.ns.add(7, ME, PEER, "网页上发的 ![image](https://cdn.nodeimage.com/i/abc.png)")
+        self.assertEqual(self.b.poll_dm(), 1)
+        last = [s for s in self.tg.sent() if s.get("message_thread_id") == thread][-1]
+        self.assertEqual(last["text"], d.MINE + "网页上发的")
+        self.assertEqual(len(self.tg.sent("sendPhoto")), 1)
+        self.assertIn(7, self._ns_ids_in_map())
+        self.assertTrue(self.tg.sent("editForumTopic")[-1]["name"].startswith(d.UNREAD))
+        n = len(self.tg.calls)
+        self.assertEqual(self.b.poll_dm(), 0)
+        self.assertEqual(len(self.tg.calls), n)
+        self.assertEqual(self.ns_sends(), [])                     # 镜像只往 TG 显示，绝不回发 NS
+
+    def test_tg_sent_message_not_echoed(self):
+        thread = self._open_topic()
+        self.b.handle_update(self.msg("hello", thread=thread))
+        sent_id = max(m[0] for m in self.ns.msgs)
+        self.assertEqual(self.b._lookup(50), (PEER, "Peer"))
+        self.assertIn(sent_id, self._ns_ids_in_map())
+        n = len(self.tg.sent())
+        self.assertEqual(self.b.poll_dm(), 0)
+        self.assertEqual(len(self.tg.sent()), n)
+        self.assertEqual(self.store.get("dm_cursor"), str(sent_id))
+        # 之后对方回复、我再从网页发，照常各镜像一次
+        self.ns.add(sent_id + 1, PEER, ME, "收到")
+        self.ns.add(sent_id + 2, ME, PEER, "网页补一句")
+        self.assertEqual(self.b.poll_dm(), 2)
+        self.assertEqual([s["text"] for s in self.tg.sent()[-2:]], ["收到", d.MINE + "网页补一句"])
+
+    def test_poll_racing_with_tg_send_does_not_echo(self):
+        import threading
+        thread = self._open_topic()
+        orig = self.ns.__class__.__call__
+        racer = {}
+
+        def call(slf, method, url, cookie, body=None, accept="application/json"):
+            res = orig(slf, method, url, cookie, body, accept)
+            if url == "message/send":            # 发出后、登记 id 前，轮询线程恰好醒来
+                t = threading.Thread(target=lambda: racer.setdefault("n", self.b.poll_dm()))
+                t.start()
+                t.join(0.3)
+                racer["blocked"] = t.is_alive()
+                racer["t"] = t
+            return res
+
+        self.ns.__class__.__call__ = call
+        try:
+            self.b.handle_update(self.msg("hello", thread=thread))
+            racer["t"].join(5)
+        finally:
+            self.ns.__class__.__call__ = orig
+        self.assertTrue(racer["blocked"])         # 轮询被镜像锁挡住，没有插进中间
+        self.assertEqual(racer["n"], 0)
+        self.assertFalse(any(s.get("text", "").startswith(d.MINE) for s in self.tg.sent()))
+
+    def test_send_id_lookup_failure_degrades_to_one_extra_display(self):
+        thread = self._open_topic()
+        orig = self.ns.__class__.__call__
+        state = {"after_send": False}
+
+        def call(slf, method, url, cookie, body=None, accept="application/json"):
+            if url == "message/send":
+                state["after_send"] = True
+            elif url.startswith("message/with/") and state["after_send"]:
+                state["after_send"] = False
+                return None, "net"
+            return orig(slf, method, url, cookie, body, accept)
+
+        self.ns.__class__.__call__ = call
+        try:
+            self.b.handle_update(self.msg("hello", thread=thread))
+            self.assertEqual(self.b.poll_dm(), 1)
+            self.assertEqual(self.b.poll_dm(), 0)
+        finally:
+            self.ns.__class__.__call__ = orig
+        self.assertEqual([s["text"] for s in self.tg.sent() if s.get("text", "").startswith(d.MINE)],
+                         [d.MINE + "hello"])
+        self.assertEqual(len(self.ns_sends()), 1)                 # 不丢、不重发
+
+    def test_dm_map_migrates_old_schema(self):
+        path = os.path.join(self.tmp.name, "old.db")
+        st = Store(path, os.path.join(self.tmp.name, "k2.key"))
+        with st._db() as conn:
+            conn.execute("CREATE TABLE dm_map(tg_msg_id INTEGER PRIMARY KEY, ns_uid INTEGER NOT NULL, "
+                         "ns_name TEXT, created_at TEXT)")
+            conn.execute("INSERT INTO dm_map VALUES(1, 2, 'x', 't')")
+        b = d.Bridge(st, ns=self.ns, tg=self.tg)
+        d.Bridge(st, ns=self.ns, tg=self.tg)                      # 幂等
+        self.assertEqual(b._lookup(1), (2, "x"))
+        b._remember(3, 2, "x", 99)
+        self.assertTrue(b._mirrored(99))
+
+    def test_dm_base_name_inverts_topic_title(self):
+        f = d.Bridge._dm_base_name
+        self.assertEqual(f("Peer (LV 3 202天)"), "Peer")
+        self.assertEqual(f("a b (c) (LV 6 1天)"), "a b (c)")      # 名字带空格/括号不误切
+        self.assertEqual(f("Peer (LV 3)"), "Peer")
+        self.assertEqual(f("Peer (12天)"), "Peer")
+        self.assertEqual(f("Peer"), "Peer")
+        self.assertEqual(f(d.UNREAD + "Peer (LV 3 202天)"), "Peer")
+
+    def test_send_ack_uses_peer_name(self):
+        thread = self._open_topic()
+        self.b._react = lambda mid: False                        # 走「✅ 已发给 X」兜底
+        self.b.handle_update(self.msg("hello", thread=thread))
+        self.assertEqual(self.tg.sent()[-1]["text"], "✅ 已发给 Peer")
 
     def test_to_command_opens_topic_and_sends(self):
         self.b.handle_update(self.msg("/to 321 你好呀"))
@@ -452,7 +657,7 @@ class BridgeTests(unittest.TestCase):
         return len([c for c in self.ns.calls if "/post-" in c[1]])
 
     def test_activity_stale_page_cache_refetches_new_floor(self):
-        """回归（2026-11-30）：缓存页早于新楼层，2-7 楼只推了标题。"""
+        """回归：缓存页早于新楼层时，后面几楼只推了标题。"""
         self.ns.reply = [self._reply(1, 77, 3)]
         self.b.poll_activity("reply")                     # 基线
         self.ns.reply = [self._reply(2, 77, 3), self._reply(1, 77, 3)]
@@ -596,11 +801,6 @@ class BridgeTests(unittest.TestCase):
         finally:
             self.ns.__class__.__call__ = orig
 
-    def test_is_cf_block(self):
-        self.assertTrue(d.is_cf_block("<title>NodeSeek | security check</title>"))
-        self.assertTrue(d.is_cf_block("<title>Just a moment...</title>"))
-        self.assertFalse(d.is_cf_block('{"success":false}'))
-
     def test_post_page_budget_and_cache(self):
         self.b.post_budget = 1
         self.assertIsNotNone(self.b._post_page(5))
@@ -616,7 +816,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(p["comments"]["77"]["reply"], "我的回复 [图片]")
         self.assertEqual(p["comments"]["77"]["images"], ["https://www.nodeseek.com/a.png"])
 
-    # ---------------- 帖子/回复里的图片与表情（2026-12-09：原先只剩「[图片]」文字）
+    # ---------------- 帖子/回复里的图片与表情
     def test_parse_post_images_and_stickers(self):
         p = d.parse_post(IMG_HTML)
         c = p["comments"]["91"]
@@ -670,29 +870,6 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.b.poll_activity("reply"), 1)
         self.assertNotIn("没有文字内容", self.tg.sent()[-1]["text"])
         self.assertEqual(self.nsfetched, [STICKER])
-
-    def test_browser_get_bytes(self):
-        import base64
-        from nscheckin import core
-        calls = []
-
-        def fake(method, url, headers, body, cookie, binary=False):
-            calls.append((url, cookie, binary))
-            if url.endswith("/404.png"):
-                return {"status": 404, "b64": False, "text": "nf"}
-            return {"status": 200, "b64": True, "content_type": "image/png", "text": base64.b64encode(b"PNG").decode()}
-
-        old = core._BROWSER_FETCH
-        core.set_browser_fetch(fake)
-        try:
-            self.assertEqual(core.browser_get_bytes(STICKER, "c=1"), b"PNG")
-            self.assertEqual(calls[-1], (STICKER, "c=1", True))
-            with self.assertRaises(RuntimeError):
-                core.browser_get_bytes("https://www.nodeseek.com/static/404.png")
-            with self.assertRaises(ValueError):
-                core.browser_get_bytes("https://evil.example.com/x.png")
-        finally:
-            core.set_browser_fetch(old)
 
 
 if __name__ == "__main__":

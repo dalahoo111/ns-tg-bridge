@@ -1,245 +1,208 @@
-"""离线夹具测试：不联网、不接触真实 NodeSeek。
-
-覆盖用户明确关心的语义：
-1. 流水已显示今日签到 → 绝不重复 POST。
-2. 正常签到成功。
-3. POST 403 但流水确认已入账 → 判成功（歧义结果不瞎重试）。
-4. POST 403 且流水无记录 → 判 Cookie 失效。
-5. 只读流水就返回未登录 → Cookie 失效，且不发 POST。
-6. 流水接口网络异常 → 主动放弃签到（不做盲目 POST）。
-"""
+"""传输层：直连优先、被拦转浏览器、分清「IP 被拦」与「登录失效」。"""
 
 from __future__ import annotations
 
-import json
+import base64
 import os
 import sys
-import tempfile
 import unittest
-from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from nscheckin import core  # noqa: E402
-from nscheckin import store as store_mod  # noqa: E402
+from ns_tg_bridge import bridge, core  # noqa: E402
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
-
-
-def ledger_ok(rows):
-    return (200, json.dumps({"success": True, "data": rows}))
-
-
-def today_row(amount=5, desc="签到收益 鸡腿"):
-    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return [amount, 100, desc, ts]
+API = "https://www.nodeseek.com/api/notification/unread-count"
+PNG = "https://www.nodeseek.com/static/image/sticker/a/1.png"
+CF_PAGE = "<html><title>Just a moment...</title>cf-chl</html>"
+# NodeSeek 自己的拦截页，接口路径上的版本不含任何 Cloudflare 字样
+SEC_PAGE = ('<!doctype html> <html lang="en"> <head> <meta charset="UTF-8" /> '
+            '<title>NodeSeek | security check</title> <script type="module" src="https://example.com/loader.js"></script>')
 
 
-def yesterday_row(amount=5, desc="签到收益 鸡腿"):
-    from datetime import timedelta
-
-    ts = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return [amount, 100, desc, ts]
+# 正常首页也引用了 Cloudflare 的脚本
+HOME = ('<title>NodeSeek</title><script src="/cdn-cgi/challenge-platform/scripts/main.js"></script>'
+        '<script src="https://static.cloudflareinsights.com/beacon.min.js"></script>')
 
 
-class FakeClient:
-    def __init__(self, plan: dict[str, list]) -> None:
-        self.plan = {k: list(v) for k, v in plan.items()}
-        self.calls: list[tuple[str, str]] = []
+class Direct:
+    """curl_cffi 替身：按队列返回 (status, text) 或抛异常。"""
+
+    def __init__(self, *answers, binary=None, anonymous=None):
+        self.answers, self.binary, self.anonymous = list(answers), binary, anonymous
+        self.calls, self.anonymous_calls = [], 0
 
     @staticmethod
-    def _key(url: str) -> str:
-        if "attendance" in url:
-            return "attendance"
-        if "/api/account/credit/" in url:
-            return "ledger"
-        if "signIn" in url:
-            return "login"
-        return url
+    def _give(a):
+        if isinstance(a, Exception):
+            raise a
+        return a
 
-    def request(self, method, url, *, headers=None, json_data=None, timeout=25, impersonate="chrome"):
-        key = self._key(url)
-        self.calls.append((method, key))
-        if key not in self.plan or not self.plan[key]:
-            raise AssertionError(f"未预期的请求: {method} {url}")
-        item = self.plan[key][0]
-        if isinstance(item, Exception):
-            self.plan[key][0] = item  # 保留，模拟持续不通
-            raise item
-        self.plan[key].pop(0)
-        status, body = item
-        return core.Resp(status, body)
+    def request(self, method, url, *, headers, json_data=None, timeout=0):
+        self.calls.append((method, url, dict(headers), json_data))
+        return core.Resp(*self._give(self.answers.pop(0)))
+
+    def get_bytes(self, url, *, headers, timeout=0):
+        self.calls.append(("GET-bytes", url, dict(headers), None))
+        return self._give(self.binary)
+
+    def anonymous_get(self, url, timeout=0):
+        self.anonymous_calls += 1
+        return core.Resp(*self._give(self.anonymous))
 
 
-class CoreTests(unittest.TestCase):
+class Browser:
+    """浏览器服务替身。"""
+
+    def __init__(self, status=200, text='{"ok":1}', error=None):
+        self.status, self.text, self.error = status, text, error
+        self.calls = []
+
+    def __call__(self, method, url, headers, body, cookie, binary=False):
+        self.calls.append((method, url, dict(headers), body, cookie, binary))
+        if self.error:
+            raise self.error
+        if binary:
+            return {"status": 200, "text": base64.b64encode(b"PNGDATA").decode(), "b64": True}
+        return {"status": self.status, "text": self.text}
+
+
+class Base(unittest.TestCase):
     def setUp(self):
-        self._orig = core.CLIENT
-        self._orig_candidates = core.IMPERSONATE_CANDIDATES
-        # 指纹轮换是独立议题，这里固定单一指纹以保证用例确定性
-        core.IMPERSONATE_CANDIDATES = ("chrome",)
-        core._IMPERSONATE_CACHE = None
+        self._orig = (core.CLIENT, core._browser_fetch, core._browser_until)
+        core._browser_until = 0.0
+        self.browser = Browser()
+        core.set_browser_fetch(self.browser)
 
     def tearDown(self):
-        core.CLIENT = self._orig
-        core.IMPERSONATE_CANDIDATES = self._orig_candidates
-        core._IMPERSONATE_CACHE = None
-
-    def _use(self, plan):
-        fake = FakeClient(plan)
-        core.CLIENT = fake
-        return fake
-
-    # ---- 解析 ----
-    def test_parse_attendance_success(self):
-        self.assertEqual(core.parse_attendance(200, json.dumps({"success": True, "message": "获得 5 鸡腿"})),
-                         (core.OK, "获得 5 鸡腿"))
-
-    def test_parse_attendance_already(self):
-        result, msg = core.parse_attendance(200, json.dumps({"success": False, "message": "您已完成签到"}))
-        self.assertEqual(result, core.ALREADY)
-
-    def test_parse_attendance_403_challenge(self):
-        result, _ = core.parse_attendance(403, "<html>Just a moment...</html>")
-        self.assertEqual(result, core.FORBIDDEN)
-
-    def test_parse_attendance_non_json(self):
-        result, _ = core.parse_attendance(502, "<html>bad gateway</html>")
-        self.assertEqual(result, core.ERROR)
-
-    def test_parse_ledger_both_shapes(self):
-        list_shape = {"success": True, "data": [[5, 10, "签到收益 鸡腿", "2026-10-15T01:00:00Z"]]}
-        dict_shape = {"success": True, "data": [{"amount": 3, "description": "签到收益 鸡腿", "timestamp": "2026-10-15T01:00:00Z"}]}
-        self.assertEqual(core.parse_ledger(list_shape)[0]["amount"], 5)
-        self.assertEqual(core.parse_ledger(dict_shape)[0]["amount"], 3)
-
-    def test_timezone_conversion(self):
-        dt = core.to_shanghai("2026-10-15T01:00:00Z")
-        self.assertEqual(dt.strftime("%Y-%m-%d %H:%M"), "2026-10-15 09:00")
-
-    # ---- 幂等 ----
-    def test_no_post_when_already_signed(self):
-        fake = self._use({"ledger": [ledger_ok([today_row()])]})
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.ALREADY)
-        self.assertTrue(outcome.confirmed)
-        self.assertNotIn(("POST", "attendance"), fake.calls)
-
-    def test_normal_success(self):
-        fake = self._use({
-            "ledger": [ledger_ok([])],
-            "attendance": [(200, json.dumps({"success": True, "message": "签到成功，获得 5 鸡腿"}))],
-        })
-        outcome = core.checkin("cookie=1", lucky=True)
-        self.assertEqual(outcome.result, core.OK)
-        self.assertIn(("POST", "attendance"), fake.calls)
-
-    def test_ambiguous_403_confirmed_by_ledger(self):
-        fake = self._use({
-            "ledger": [ledger_ok([]), ledger_ok([today_row()])],
-            "attendance": [(403, "<html>Just a moment...</html>")],
-        })
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.OK)
-        self.assertTrue(outcome.confirmed)
-        self.assertEqual(len([c for c in fake.calls if c[0] == "POST"]), 1, "歧义结果不得重复 POST")
-
-    def test_ambiguous_403_not_in_ledger_is_cookie_problem(self):
-        self._use({
-            "ledger": [ledger_ok([]), ledger_ok([])],
-            "attendance": [(403, "<html>Just a moment...</html>")],
-        })
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.INVALID)
-        self.assertFalse(outcome.cookie_valid)
-
-    def test_ledger_says_invalid_no_post(self):
-        fake = self._use({"ledger": [(403, "<html>Just a moment...</html>")]})
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.INVALID)
-        self.assertNotIn(("POST", "attendance"), fake.calls)
-
-    def test_ledger_network_error_aborts(self):
-        fake = self._use({"ledger": [ConnectionError("dns fail")]})
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.ERROR)
-        self.assertIn("放弃签到", outcome.message)
-        self.assertNotIn(("POST", "attendance"), fake.calls)
-
-    def test_no_cookie(self):
-        self._use({})
-        outcome = core.checkin("", lucky=False)
-        self.assertEqual(outcome.result, core.INVALID)
-
-    def test_fingerprint_fallback_on_read_only_request(self):
-        """只读请求允许换指纹：首个 403 挑战、第二个成功。"""
-        core.IMPERSONATE_CANDIDATES = ("chrome", "firefox")
-        fake = self._use({"ledger": [(403, "<html>Just a moment...</html>"), ledger_ok([today_row()])]})
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.ALREADY)
-        self.assertEqual([c for c in fake.calls if c[0] == "GET"], [("GET", "ledger")] * 2)
-
-    def test_attendance_post_never_repeats_across_fingerprints(self):
-        """变更接口即使遇到 403 挑战也只发一次。"""
-        core.IMPERSONATE_CANDIDATES = ("chrome", "firefox", "safari18_0")
-        fake = self._use({
-            "ledger": [ledger_ok([]), ledger_ok([])],
-            "attendance": [(403, "<html>Just a moment...</html>")],
-        })
-        outcome = core.checkin("cookie=1", lucky=False)
-        self.assertEqual(outcome.result, core.INVALID)
-        posts = [c for c in fake.calls if c[0] == "POST"]
-        self.assertEqual(len(posts), 1, f"签到 POST 必须只发一次，实际 {len(posts)} 次")
+        core.CLIENT, core._browser_fetch, core._browser_until = self._orig
 
 
-class StoreTests(unittest.TestCase):
-    def test_encryption_round_trip_and_permissions(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            st = store_mod.Store(os.path.join(tmp, "t.db"), os.path.join(tmp, "k.key"))
-            acc_id = st.add_account(
-                label="主号", username="demo_user", password="p@ss", cookie="cf_clearance=abc",
-                mode="lucky", tg_bot_token="123:ABC", tg_chat_id="999", tg_enabled=True,
-            )
-            secrets_map = st.account_secrets(acc_id)
-            self.assertEqual(secrets_map["password"], "p@ss")
-            self.assertEqual(secrets_map["cookie"], "cf_clearance=abc")
-            self.assertEqual(secrets_map["tg_bot_token"], "123:ABC")
+class RequestTests(Base):
+    def test_direct_ok_never_touches_browser(self):
+        core.CLIENT = Direct((200, '{"unread":0}'))
+        resp, via, err = core.request("GET", API, headers={"Cookie": "a=b"})
+        self.assertEqual((resp.status, via, err), (200, "direct", None))
+        self.assertEqual(self.browser.calls, [])
 
-            with open(os.path.join(tmp, "t.db"), "rb") as fh:
-                raw = fh.read()
-            self.assertNotIn(b"p@ss", raw, "密码不得明文落库")
-            self.assertNotIn(b"cf_clearance=abc", raw, "Cookie 不得明文落库")
-            self.assertNotIn(b"123:ABC", raw, "Bot Token 不得明文落库")
+    def test_block_page_resent_via_browser_with_same_body(self):
+        for page in (CF_PAGE, SEC_PAGE):
+            core._browser_until = 0.0
+            self.browser.calls.clear()
+            core.CLIENT = Direct((403, page))
+            resp, via, err = core.request("POST", API, headers={"Cookie": "a=b", "X": "1"}, json_data={"content": "hi"})
+            self.assertEqual((resp.status, via, err), (200, "browser", None))
+            self.assertEqual(len(self.browser.calls), 1)
+            method, url, hdrs, body, cookie, _ = self.browser.calls[0]
+            self.assertEqual((method, url, cookie, body), ("POST", API, "a=b", '{"content": "hi"}'))
+            self.assertNotIn("Cookie", hdrs)             # Cookie 单独交给浏览器上下文
 
-            mode = oct(os.stat(os.path.join(tmp, "k.key")).st_mode & 0o777)
-            self.assertEqual(mode, "0o600", "主密钥权限必须是 0600")
+    def test_sticky_window_skips_direct_then_expires(self):
+        core.CLIENT = Direct((403, CF_PAGE), (200, "{}"))
+        core.request("GET", API, headers={})
+        core.request("GET", API, headers={})             # 窗口内：不再试直连
+        self.assertEqual((len(core.CLIENT.calls), len(self.browser.calls)), (1, 2))
+        with mock.patch.object(core.time, "time", return_value=core._browser_until + 1):
+            resp, via, _ = core.request("GET", API, headers={})
+        self.assertEqual((resp.status, via), (200, "direct"))
 
-            acc = st.get_account(acc_id)
-            self.assertEqual(acc["mode"], "lucky")
+    def test_network_error_never_resent(self):
+        core.CLIENT = Direct(TimeoutError("read timed out"))
+        resp, _via, err = core.request("POST", API, headers={}, json_data={"x": 1})
+        self.assertIsNone(resp)
+        self.assertIn("TimeoutError", err)
+        self.assertEqual(self.browser.calls, [])
 
-    def test_password_hash(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            st = store_mod.Store(os.path.join(tmp, "t.db"), os.path.join(tmp, "k.key"))
-            self.assertFalse(st.admin_set())
-            st.set_admin_password("hunter2hunter2")
-            self.assertTrue(st.admin_set())
-            self.assertTrue(st.check_admin_password("hunter2hunter2"))
-            self.assertFalse(st.check_admin_password("wrong"))
+    def test_origin_403_returned_as_is(self):
+        for text in ('{"success":false,"message":"forbidden"}', '{"success":false,"message":"security check failed"}'):
+            core.CLIENT = Direct((403, text))
+            resp, via, _ = core.request("POST", API, headers={}, json_data={"x": 1})
+            self.assertEqual((resp.status, via), (403, "direct"))
+        self.assertEqual(self.browser.calls, [])         # 源站自己的 403 不许重发
+
+    def test_other_hosts_never_use_browser(self):
+        core.CLIENT = Direct((403, CF_PAGE))
+        resp, via, _ = core.request("GET", "https://rss.nodeseek.com/", headers={})
+        self.assertEqual((resp.status, via), (403, "direct"))
+        self.assertEqual(self.browser.calls, [])
+
+    def test_without_browser_block_page_sent_once(self):
+        core.set_browser_fetch(None)
+        core.CLIENT = Direct((403, SEC_PAGE))
+        resp, via, _ = core.request("POST", API, headers={}, json_data={"x": 1})
+        self.assertEqual((resp.status, via), (403, "direct"))
+        self.assertEqual(len(core.CLIENT.calls), 1)
+        self.assertFalse(core.browser_sticky())
 
 
-class SchedulerTests(unittest.TestCase):
-    def test_target_passed_logic(self):
-        from nscheckin import scheduler as sch
+class ReasonTests(Base):
+    """ns_request 必须分清：登录失效 / IP 被拦 / 浏览器服务坏了 / 网络错误。"""
 
-        self.assertTrue(sch.PanelScheduler._target_passed({"schedule_mode": "fixed", "fixed_time": "00:01"}))
-        self.assertFalse(sch.PanelScheduler._target_passed({"schedule_mode": "fixed", "fixed_time": "23:59"}))
+    def ask(self):
+        return bridge.ns_request("GET", "message/list", "a=b")
 
-    def test_hhmm_parse_fallback(self):
-        from nscheckin import scheduler as sch
+    def test_browser_account_blocked_is_login_bad(self):
+        for page in (CF_PAGE, SEC_PAGE):
+            core._browser_until = 0.0
+            core.CLIENT = Direct((403, page))
+            self.browser.status, self.browser.text = 403, page
+            self.assertEqual(self.ask(), (403, bridge.LOGIN_BAD))
+            self.assertEqual(core.CLIENT.anonymous_calls, 0)   # 浏览器已经匿名验证过，不用再探
 
-        self.assertEqual(sch._parse_hhmm("07:05", (9, 0)), (7, 5))
-        self.assertEqual(sch._parse_hhmm("garbage", (9, 0)), (9, 0))
+    def test_browser_anonymous_blocked_is_ip_block(self):
+        core.CLIENT = Direct((403, SEC_PAGE))
+        self.browser.error = core.BrowserBlocked("超时仍停在安全验证页")
+        self.assertEqual(self.ask(), (403, bridge.CF_BLOCK))
+
+    def test_browser_failure_is_browser_down(self):
+        core.CLIENT = Direct((403, SEC_PAGE))
+        self.browser.error = ConnectionError("refused")
+        self.assertEqual(self.ask(), (None, bridge.BROWSER_DOWN))
+
+    def test_network_error_is_passed_through(self):
+        core.CLIENT = Direct(TimeoutError("t"))
+        status, data = self.ask()
+        self.assertIsNone(status)
+        self.assertIn("TimeoutError", data)
+
+    def test_without_browser_anonymous_probe_tells_reason(self):
+        core.set_browser_fetch(None)
+        for anonymous, want in (((200, HOME), bridge.LOGIN_BAD),
+                                ((403, SEC_PAGE), bridge.CF_BLOCK),
+                                ((502, "bad gateway"), None),           # 判断不了就不下结论
+                                (TimeoutError("t"), None)):
+            core.CLIENT = Direct((403, SEC_PAGE), anonymous=anonymous)
+            self.assertEqual(self.ask(), (403, want))
+            self.assertEqual(core.CLIENT.anonymous_calls, 1)
+
+    def test_no_probe_when_source_site_says_403(self):
+        core.set_browser_fetch(None)
+        core.CLIENT = Direct((403, '{"success":false}'))
+        self.assertEqual(self.ask(), (403, {"success": False}))
+        self.assertEqual(core.CLIENT.anonymous_calls, 0)
+
+
+class BytesTests(Base):
+    def test_direct_ok(self):
+        core.CLIENT = Direct(binary=(200, "image/png", b"PNG"))
+        self.assertEqual(core.site_bytes(PNG, "c=d"), b"PNG")
+        self.assertEqual(self.browser.calls, [])
+
+    def test_blocked_falls_back_to_browser(self):
+        core.CLIENT = Direct(binary=(403, "text/html", b"<html>"))
+        self.assertEqual(core.site_bytes(PNG, "c=d"), b"PNGDATA")
+        self.assertEqual(self.browser.calls[0][4:], ("c=d", True))
+        self.assertTrue(core.browser_sticky())
+
+    def test_failures_raise(self):
+        core.set_browser_fetch(None)
+        for answer in ((403, "text/html", b"<html>"), OSError("x")):
+            core.CLIENT = Direct(binary=answer)
+            with self.assertRaises(RuntimeError):
+                core.site_bytes(PNG)
+        with self.assertRaises(ValueError):
+            core.site_bytes("https://evil.example.com/x.png")
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
