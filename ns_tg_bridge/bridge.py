@@ -854,7 +854,9 @@ class Bridge:
                 self.login_told = True
                 self.say("🚨 <b>哎呀，NodeSeek 账号登录失效了 (;´༎ຶД༎ຶ`)</b>\n"
                          f"依据：{html.escape(why[:200])}\n"
-                         "请在浏览器重新登录 NodeSeek，再用 tools/bridge_setup.py 更新 NS_COOKIE；不用重启桥，会自动续上。")
+                         + ("会自动重新登录，先不用动手；登不上会另外通知你，登录好后桥自动续上。"
+                            if self.store.get("ns_password") else
+                            "请在浏览器重新登录 NodeSeek，再用 tools/bridge_setup.py 更新 NS_COOKIE；不用重启桥，会自动续上。"))
             else:
                 self.say("🚨 <b>哎呀，NodeSeek 桥拉取失败了 (;´༎ຶД༎ຶ`)</b>\n"
                          f"原因：{html.escape(why[:200])}\n"

@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ns-tg-bridge"
-version = "2.0.0"
+version = "2.1.0"
 description = "Self-hosted two-way bridge between NodeSeek and Telegram"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = ["curl_cffi", "cryptography", "requests"]
+
+[project.optional-dependencies]
+login = ["nodriver>=0.50.6"]
 
 [tool.setuptools]
 # 扁平布局里还有 deploy/ 等目录，显式声明包列表，别让自动发现把它们当顶层包

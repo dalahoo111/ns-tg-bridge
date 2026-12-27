@@ -41,12 +41,15 @@ systemctl restart ns-tg-bridge
 | `--my-uid` · `--owner` | NodeSeek uid · Telegram user id |
 | `--interval` | 私信轮询间隔，单位秒，最小 15，默认 30 |
 | `--browser-url` | 浏览器服务地址，见 [browser-service.md](browser-service.md) |
+| `--no-login` | 关闭自动登录并删除已保存的账号密码，见 [auto-login.md](auto-login.md) |
 | `--show` | 看当前配置，密钥只显示「已设 / 未设」 |
 | `--disable` · `--enable` | 停用 / 启用，改完重启服务 |
 
 标准输入还可以加一行 `NODEIMAGE_API_KEY=`：从 Telegram 往 NodeSeek 发图时，图片会先传到 [NodeImage](https://www.nodeimage.com) 图床。不配也能用，只是不能发图。没给的项保持原值。
 
 ### 登录失效后换 Cookie
+
+登录态大约 30 天到期。不想每次手动换，可以启用 [自动登录](auto-login.md)。
 
 重新取一份 Cookie，只传这一项。**不用重启**，下一轮自动生效：
 
@@ -101,7 +104,8 @@ unset NS_COOKIE
 
 | 告警 | 依据 | 要不要处理 |
 |---|---|---|
-| 登录失效 | 不带账号能访问、带上账号就被拦，或返回 401 | 要，换 Cookie |
+| 登录失效 | 不带账号能访问、带上账号就被拦，或返回 401 | 要，换 Cookie；启用了自动登录就不用 |
+| 自动登录没成功 | 换新 Cookie 失败，会附上原因 | 看告警里的说明，见 [auto-login.md](auto-login.md) |
 | 风控了服务器 IP | 不带账号也被拦 | 不用，每 5 分钟探测一次，解除后自动续上 |
 | 浏览器服务不可用 | 代发请求失败 | 检查浏览器服务 |
 | 拉取失败 | 其它原因，会附上错误 | 先观察，每 5 分钟自动再试 |
@@ -121,6 +125,7 @@ unset NS_COOKIE
 | `GET /api/account/getInfo/{uid}` | 对方的用户名、等级、注册时间 |
 | `GET /post-{id}-{page}` | 帖子页，用于取标题、正文、引用和楼层内容（每页 10 楼） |
 | `GET https://rss.nodeseek.com/` | 新帖 RSS |
+| `POST /api/account/signIn` | 仅自动登录：用账号密码换新 Cookie |
 | `GET /api/content/floor-data` + drand 公开随机数 | 计算抽奖结果 |
 
 ## 8. 数据与备份

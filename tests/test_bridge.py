@@ -240,8 +240,16 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("登录失效", self._alert_for(403, d.LOGIN_BAD))
         self.assertEqual(self.b.health(), ("down", "login-bad"))
 
+    def test_login_bad_alert_mentions_auto_login_when_enabled(self):
+        self.store.set_secret("ns_password", "pw")
+        text = self._alert_for(403, d.LOGIN_BAD)
+        self.assertIn("会自动重新登录", text)
+        self.assertNotIn("NS_COOKIE", text)
+
     def test_alert_401_is_login_bad(self):
-        self.assertIn("登录失效", self._alert_for(401, None))
+        text = self._alert_for(401, None)
+        self.assertIn("登录失效", text)
+        self.assertIn("NS_COOKIE", text)               # 没启用自动登录：告诉用户怎么换 Cookie
 
     def test_alert_unknown_failure_does_not_claim_login(self):
         """原因不明的 403/5xx/网络错误不许说成登录失效。"""

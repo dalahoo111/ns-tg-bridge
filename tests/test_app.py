@@ -90,6 +90,16 @@ class SetupToolTests(unittest.TestCase):
             self.assertEqual(r.returncode, 2, stdin)
             self.assertNotIn("s3cr3t", r.stdout + r.stderr)
 
+    def test_login_credentials_encrypted_and_removable(self):
+        r = self.run_tool(stdin="NS_USERNAME=demo_user\nNS_PASSWORD=p=s3cr3t\n")
+        self.assertNotIn("s3cr3t", r.stdout + r.stderr)
+        s = Store.open(self.tmp.name)
+        self.assertEqual((s.get_secret("ns_username"), s.get_secret("ns_password")), ("demo_user", "p=s3cr3t"))
+        self.assertTrue(s.get("ns_password").startswith("gAAAA"))
+        self.run_tool("--no-login")
+        self.assertIsNone(s.get("ns_username"))
+        self.assertIsNone(s.get("ns_password"))
+
     def test_unconfigured_bridge_exits_2(self):
         r = subprocess.run([sys.executable, "-m", "ns_tg_bridge"], cwd=ROOT, env=self.env, capture_output=True,
                            text=True, timeout=60)
